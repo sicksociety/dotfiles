@@ -225,22 +225,147 @@ alias msodde='python3 /tools/DidierStevensSuite/msodde.py'
 alias numbers-to-string='python3 /tools/DidierStevensSuite/numbers-to-string.py'
 alias xor-kpa='python3 /tools/DidierStevensSuite/xor-kpa.py'
 alias translate='python3 /tools/DidierStevensSuite/translate.py'
-# Auto-start tmux (but avoid nesting and non-interactive edge cases)
-if command -v tmux &>/dev/null &&
-  [ -n "$PS1" ] &&
-  [[ ! "$TERM" =~ screen ]] &&
-  [[ ! "$TERM" =~ tmux ]] &&
-  [ -z "$TMUX" ]; then
-  exec tmux new-session -A -s main
-fi
 alias update='sudo apt update && sudo apt upgrade -y'
-# Enable kubectl autocompletion
-source <(kubectl completion bash)
 
-# Setup short alias 'k'
-alias k=kubectl
 
 # Extend autocompletion to the 'k' alias
 complete -o default -F __start_kubectl k
 alias vi='nvim'
 alias vim='nvim'
+# =============================================================================
+# tmux-sessions.bash - tmux auto-start + session management
+#
+# Install:  cp tmux-sessions.bash ~/.config/bash/tmux-sessions.bash
+# Source it from the TOP of ~/.bashrc (right after the "not interactive" check),
+# so the shell hands off to tmux before oh-my-posh / conda / fzf are loaded:
+#
+#   [ -f ~/.config/bash/tmux-sessions.bash ] && . ~/.config/bash/tmux-sessions.bash
+#
+# Commands:
+#   ts [name]    pick a session with fzf (type a new name + Enter to create),
+#                or open/create <name> directly
+#   tp           open/create a session named after the current directory
+#   tk [name..]  kill sessions (fzf multi-select if no name is given)
+#   tl           list sessions
+#   td           detach
+#
+# Switches (set before sourcing, or export in your environment):
+#   NO_TMUX=1                  skip auto-start for this shell
+#   touch ~/.no-tmux           skip auto-start everywhere (rm to re-enable)
+#   TMUX_AUTO_MODE=shared      old behaviour: every terminal attaches to "main"
+#   TMUX_AUTO_MODE=new         (default) each terminal gets its own session:
+#                              it reuses a detached one if there is one,
+#                              otherwise creates main, s2, s3, ...
+# =============================================================================
+
+# --------------------------- internal helpers --------------------------------
+
+# Attach to (or, from inside tmux, switch to) session $1, creating it if needed.
+_tmux_open() {
+  local name=${1//[.:]/_} # tmux silently rewrites '.' and ':' in names
+  [ -n "$name" ] || return 1
+  if ! tmux has-session -t "=$name" 2>/dev/null; then
+    tmux new-session -d -s "$name" -c "$PWD" || return
+  fi
+  if [ -n "$TMUX" ]; then
+    tmux switch-client -t "=$name"
+  else
+    tmux attach-session -t "=$name"
+  fi
+}
+
+# --------------------------- user commands -----------------------------------
+
+ts() {
+  if [ -n "$1" ]; then
+    _tmux_open "$1"
+    return
+  fi
+  if ! command -v fzf >/dev/null 2>&1; then
+    tmux list-sessions
+    return
+  fi
+  local out query sel name
+  out=$(
+    tmux list-sessions -F '#{session_name}  (#{session_windows} win, #{?session_attached,attached,detached})' 2>/dev/null |
+      fzf --print-query --height=40% --reverse --prompt='session> ' \
+        --header='enter: open | type a new name + enter: create' \
+        --preview='tmux capture-pane -ep -t {1}' --preview-window=right:50%
+  ) || true
+  query=$(sed -n 1p <<<"$out")
+  sel=$(sed -n 2p <<<"$out")
+  name=${sel%% *}
+  [ -n "$name" ] || name=$query
+  [ -n "$name" ] && _tmux_open "$name"
+}
+
+tp() { _tmux_open "$(basename "$PWD")"; }
+
+tk() {
+  local s
+  if [ $# -gt 0 ]; then
+    for s in "$@"; do tmux kill-session -t "=$s"; done
+    return
+  fi
+  if ! command -v fzf >/dev/null 2>&1; then
+    echo "usage: tk <session>..." >&2
+    return 1
+  fi
+  tmux list-sessions -F '#{session_name}' 2>/dev/null |
+    fzf --multi --height=40% --reverse --prompt='kill> ' \
+      --header='tab: multi-select | enter: kill' |
+    while read -r s; do tmux kill-session -t "=$s"; done
+}
+
+alias tl='tmux list-sessions'
+alias td='tmux detach'
+
+# Tab-completion for session names
+_tmux_complete_sessions() {
+  local cur=${COMP_WORDS[COMP_CWORD]}
+  COMPREPLY=($(compgen -W "$(tmux list-sessions -F '#{session_name}' 2>/dev/null)" -- "$cur"))
+}
+complete -F _tmux_complete_sessions ts tk
+
+# --------------------------- auto-start --------------------------------------
+
+_tmux_autostart() {
+  command -v tmux >/dev/null 2>&1 || return 0
+  [ -z "$TMUX" ] || return 0                           # already inside tmux
+  [ -t 0 ] && [ -t 1 ] || return 0                     # needs a real terminal
+  case "$TERM" in screen* | tmux* | dumb) return 0 ;; esac
+  [ "$TERM_PROGRAM" = vscode ] && return 0             # VS Code integrated terminal
+  [ -z "$NO_TMUX" ] || return 0
+  [ ! -e "$HOME/.no-tmux" ] || return 0
+
+  local name att n
+
+  if [ "${TMUX_AUTO_MODE:-new}" = shared ]; then
+    tmux new-session -A -s main && exit
+    return 0
+  fi
+
+  # 1) reuse a session nobody is attached to (e.g. after a terminal was closed)
+  while IFS=$'\t' read -r att name; do
+    if [ "$att" = 0 ]; then
+      tmux attach-session -t "=$name" && exit
+      return 0
+    fi
+  done < <(tmux list-sessions -F $'#{session_attached}\t#{session_name}' 2>/dev/null)
+
+  # 2) otherwise create the first free name: main, s2, s3, ...
+  name=main
+  n=1
+  while tmux has-session -t "=$name" 2>/dev/null; do
+    n=$((n + 1))
+    name="s$n"
+  done
+  tmux new-session -s "$name" && exit
+
+  # If tmux failed for any reason we fall through to a normal shell
+  # instead of locking you out of the terminal.
+  return 0
+}
+
+_tmux_autostart
+
