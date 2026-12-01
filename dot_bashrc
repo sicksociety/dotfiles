@@ -346,13 +346,12 @@ _tmux_autostart() {
   fi
 
   # 1) reuse a session nobody is attached to (e.g. after a terminal was closed)
-  while IFS=$'\t' read -r att name; do
-    if [ "$att" = 0 ]; then
-      tmux attach-session -t "=$name" && exit
-      return 0
-    fi
-  done < <(tmux list-sessions -F $'#{session_attached}\t#{session_name}' 2>/dev/null)
-
+  name=$(tmux list-sessions -F $'#{session_attached}\t#{session_name}' 2>/dev/null |
+    awk -F'\t' '$1 == 0 { print $2; exit }')
+  if [ -n "$name" ]; then
+    tmux attach-session -t "=$name" && exit
+    return 0
+  fi
   # 2) otherwise create the first free name: main, s2, s3, ...
   name=main
   n=1
