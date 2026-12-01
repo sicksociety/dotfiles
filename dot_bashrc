@@ -369,3 +369,10 @@ _tmux_autostart() {
 
 _tmux_autostart
 
+# --- persistent, shared history ---
+shopt -s histappend                      # append instead of overwrite
+HISTSIZE=100000
+HISTFILESIZE=200000
+HISTCONTROL=ignoreboth:erasedups         # skip dupes and space-prefixed commands
+# write every command immediately, and pull in commands from other windows
+PROMPT_COMMAND="history -a; history -n${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
